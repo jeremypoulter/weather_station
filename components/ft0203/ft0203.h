@@ -95,6 +95,7 @@ class FT0203Hub : public usb_host::USBClient {
   bool submit_read_(uint32_t session);
   void handle_result_(Result result);
   void recover_endpoints_();
+  void resynchronise_();
   void publish_reading_(const Reading &reading);
   void publish_unavailable_();
   void set_responding_(bool responding);
