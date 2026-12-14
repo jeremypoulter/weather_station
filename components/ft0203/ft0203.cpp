@@ -144,6 +144,9 @@ void FT0203Hub::loop() {
   }
 
   const uint32_t now = millis();
+  if (!this->busy_.load() && static_cast<int32_t>(now - this->not_before_ms_) < 0)
+    return;
+
   if (this->draining_) {
     if (this->busy_.load()) {
       if (now - this->drain_last_activity_ms_ >= DRAIN_IDLE_MS)
@@ -172,9 +175,6 @@ void FT0203Hub::loop() {
     }
     return;
   }
-  if (static_cast<int32_t>(now - this->not_before_ms_) < 0)
-    return;
-
   if (!this->info_done_) {
     this->start_exchange_(COMMAND_INFO);
   } else if (!this->polled_ || now - this->last_poll_ms_ >= this->interval_ms_) {
@@ -201,6 +201,7 @@ bool FT0203Hub::start_exchange_(uint8_t command) {
       ENDPOINT_OUT, [this, session](const usb_host::TransferStatus &status) { this->on_out_done_(session, status); },
       request, REPORT_SIZE);
   if (!sent) {
+    ESP_LOGW(TAG, "Could not submit USB OUT for command %02x", command);
     this->busy_.store(false);
     this->handle_result_(Result::FAILED);
   }
@@ -268,15 +269,20 @@ void FT0203Hub::end_drain_(bool cancel_pending) {
 void FT0203Hub::on_out_done_(uint32_t session, const usb_host::TransferStatus &status) {
   if (session != this->session_.load())
     return;
+  ESP_LOGD(TAG, "USB OUT command %02x: %s (%u bytes)", this->command_,
+           status.success ? "success" : "failed", static_cast<unsigned>(status.data_len));
   if (!status.success || !this->submit_read_(session))
     this->finish_exchange_(Result::FAILED);
 }
 
 // USB task context.
 bool FT0203Hub::submit_read_(uint32_t session) {
-  return this->transfer_in(
+  const bool submitted = this->transfer_in(
       ENDPOINT_IN, [this, session](const usb_host::TransferStatus &status) { this->on_in_done_(session, status); },
       REPORT_SIZE);
+  if (!submitted)
+    ESP_LOGW(TAG, "Could not submit USB IN for command %02x", this->command_);
+  return submitted;
 }
 
 // USB task context.
@@ -284,18 +290,25 @@ void FT0203Hub::on_in_done_(uint32_t session, const usb_host::TransferStatus &st
   if (session != this->session_.load())
     return;
   if (!status.success) {
+    ESP_LOGW(TAG, "USB IN failed for command %02x", this->command_);
     this->finish_exchange_(Result::FAILED);
     return;
   }
+  ESP_LOGD(TAG, "USB IN command %02x (%u bytes): %s", this->command_,
+           static_cast<unsigned>(status.data_len), format_hex_pretty(status.data, status.data_len).c_str());
   switch (this->assembler_.add(status.data, status.data_len)) {
     case PacketAssembler::Status::NEED_MORE:
       if (!this->submit_read_(session))
         this->finish_exchange_(Result::FAILED);
       break;
     case PacketAssembler::Status::COMPLETE:
+      if (this->assembler_.data()[1] != this->command_)
+        ESP_LOGW(TAG, "Unexpected response command %02x (expected %02x)", this->assembler_.data()[1],
+                 this->command_);
       this->finish_exchange_(this->assembler_.data()[1] == this->command_ ? Result::PACKET : Result::FAILED);
       break;
     default:
+      ESP_LOGW(TAG, "Invalid packet length or checksum for command %02x", this->command_);
       this->finish_exchange_(Result::FAILED);
       break;
   }
@@ -315,6 +328,24 @@ void FT0203Hub::recover_endpoints_() {
   usb_host_endpoint_halt(this->device_handle_, ENDPOINT_OUT);
   usb_host_endpoint_flush(this->device_handle_, ENDPOINT_OUT);
   usb_host_endpoint_clear(this->device_handle_, ENDPOINT_OUT);
+}
+
+void FT0203Hub::resynchronise_() {
+  ESP_LOGW(TAG, "Repeated exchange failures; draining USB input and repeating device info");
+  // Reject callbacks belonging to the old exchange before cancelling transfers.
+  this->session_.fetch_add(1);
+  this->recover_endpoints_();
+  this->result_.store(Result::NONE, std::memory_order_release);
+  this->busy_.store(false);
+  this->recovering_ = false;
+  this->assembler_.reset();
+  this->info_done_ = false;
+  this->polled_ = false;
+  this->failures_ = 0;
+  this->drained_reports_ = 0;
+  this->drain_last_activity_ms_ = millis();
+  this->draining_ = true;
+  this->not_before_ms_ = millis() + RETRY_DELAY_MS;
 }
 
 void FT0203Hub::handle_result_(Result result) {
@@ -348,20 +379,22 @@ void FT0203Hub::handle_result_(Result result) {
   }
 
   if (ok) {
-    this->failures_ = 0;
-    this->status_clear_warning();
+    // Device identification alone does not mean weather readings have recovered.
+    if (this->command_ == COMMAND_CURRENT) {
+      this->failures_ = 0;
+      this->status_clear_warning();
+    }
     return;
   }
   this->failures_++;
   this->not_before_ms_ = millis() + RETRY_DELAY_MS;
   ESP_LOGW(TAG, "Exchange failed (%u in a row)", this->failures_);
   this->status_set_warning(LOG_STR("No valid reply from FT-0203"));
-  if (this->failures_ == UNAVAILABLE_AFTER_FAILURES) {
+  if (this->failures_ >= UNAVAILABLE_AFTER_FAILURES) {
     this->publish_unavailable_();
     this->set_responding_(false);
+    this->resynchronise_();
   }
-  if (this->failures_ % UNAVAILABLE_AFTER_FAILURES == 0)
-    this->recover_endpoints_();
 }
 
 void FT0203Hub::publish_reading_(const Reading &reading) {
